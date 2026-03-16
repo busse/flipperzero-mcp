@@ -1,7 +1,21 @@
 """Command-line interface for Flipper MCP server."""
 
 import asyncio
+import fcntl
 import sys
+
+_LOCK_FILE = "/tmp/flipper-mcp.lock"
+_lock_fh = None
+
+
+def _acquire_lock() -> bool:
+    global _lock_fh
+    _lock_fh = open(_LOCK_FILE, "w")
+    try:
+        fcntl.flock(_lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
 
 
 def main() -> None:
@@ -12,8 +26,12 @@ def main() -> None:
     """
     # IMPORTANT: When running under MCP stdio, stdout is reserved for JSON-RPC.
     # Send all human-readable logs to stderr.
+    if not _acquire_lock():
+        print("❌ Another flipper-mcp instance is already running. Exiting.", file=sys.stderr)
+        sys.exit(1)
+
     print("Starting Flipper Zero MCP Server...", file=sys.stderr)
-    
+
     try:
         from flipper_mcp.core.server import main as server_main
         asyncio.run(server_main())
