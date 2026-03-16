@@ -14,19 +14,20 @@ from .transport.base import FlipperTransport
 
 # Import generated protobuf classes
 try:
-    from .protobuf_gen import flipper_pb2, system_pb2, property_pb2, storage_pb2, application_pb2
+    from .protobuf_gen import flipper_pb2, system_pb2, property_pb2, storage_pb2, application_pb2, gui_pb2
     PROTOBUF_AVAILABLE = True
 except ImportError:
     PROTOBUF_AVAILABLE = False
     if TYPE_CHECKING:
         # For type checking only
-        from .protobuf_gen import flipper_pb2, system_pb2, property_pb2, storage_pb2, application_pb2
+        from .protobuf_gen import flipper_pb2, system_pb2, property_pb2, storage_pb2, application_pb2, gui_pb2
     else:
         flipper_pb2 = None
         system_pb2 = None
         property_pb2 = None
         storage_pb2 = None
         application_pb2 = None
+        gui_pb2 = None
 
 
 class ProtobufRPC:
@@ -364,7 +365,7 @@ class ProtobufRPC:
         # Add overall timeout to prevent hanging
         import asyncio
         try:
-            return await asyncio.wait_for(self._get_device_info_internal(), timeout=6.0)
+            return await asyncio.wait_for(self._get_device_info_internal(), timeout=15.0)
         except (asyncio.TimeoutError, Exception):
             return info
     
@@ -493,7 +494,7 @@ class ProtobufRPC:
         try:
             return await asyncio.wait_for(
                 self._storage_list_internal(path, include_md5=include_md5, filter_max_size=filter_max_size),
-                timeout=3.0,
+                timeout=15.0,
             )
         except Exception:
             return names
@@ -517,7 +518,7 @@ class ProtobufRPC:
                 self._storage_list_detailed_internal(
                     path, include_md5=include_md5, filter_max_size=filter_max_size
                 ),
-                timeout=3.0,
+                timeout=15.0,
             )
         except Exception:
             return entries
@@ -623,7 +624,7 @@ class ProtobufRPC:
         """
         import asyncio
         try:
-            return await asyncio.wait_for(self._storage_read_internal(path), timeout=3.0)
+            return await asyncio.wait_for(self._storage_read_internal(path), timeout=15.0)
         except Exception:
             return b""
 
@@ -656,7 +657,7 @@ class ProtobufRPC:
         """
         import asyncio
         try:
-            return await asyncio.wait_for(self._storage_info_internal(path), timeout=3.0)
+            return await asyncio.wait_for(self._storage_info_internal(path), timeout=15.0)
         except Exception:
             return None
 
@@ -685,7 +686,7 @@ class ProtobufRPC:
     async def storage_mkdir(self, path: str) -> bool:
         import asyncio
         try:
-            return await asyncio.wait_for(self._storage_mkdir_internal(path), timeout=3.0)
+            return await asyncio.wait_for(self._storage_mkdir_internal(path), timeout=15.0)
         except Exception:
             return False
 
@@ -708,7 +709,7 @@ class ProtobufRPC:
         import asyncio
         try:
             return await asyncio.wait_for(
-                self._storage_delete_internal(path, recursive=recursive), timeout=3.0
+                self._storage_delete_internal(path, recursive=recursive), timeout=15.0
             )
         except Exception:
             return False
@@ -731,25 +732,117 @@ class ProtobufRPC:
 
     async def storage_write(self, path: str, content: bytes) -> bool:
         import asyncio
+        timeout = 15.0 + len(content) / 1024  # extra 1s per KB for large files
         try:
-            return await asyncio.wait_for(self._storage_write_internal(path, content), timeout=3.0)
+            return await asyncio.wait_for(self._storage_write_internal(path, content), timeout=timeout)
         except Exception:
             return False
 
     async def _storage_write_internal(self, path: str, content: bytes) -> bool:
+        _CHUNK = 512
+        try:
+            await self._ensure_rpc_session_started()
+            cmd_id = self._get_next_command_id()
+            chunks = [content[i:i + _CHUNK] for i in range(0, max(len(content), 1), _CHUNK)]
+
+            for idx, chunk in enumerate(chunks):
+                is_last = (idx == len(chunks) - 1)
+                msg = flipper_pb2.Main()
+                msg.command_id = cmd_id
+                msg.has_next = not is_last
+                req = storage_pb2.WriteRequest()
+                req.path = path
+                f = storage_pb2.File()
+                f.data = chunk
+                req.file.CopyFrom(f)
+                msg.storage_write_request.CopyFrom(req)
+                data = msg.SerializeToString()
+                await self.transport.send(self._encode_varint(len(data)) + data)
+
+            # Wait for the single OK response to the final chunk
+            resp = await self._receive_main_message(timeout=10.0)
+            return bool(resp and resp.command_status == flipper_pb2.CommandStatus.OK)
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------------ GUI RPC
+
+    async def gui_capture_screen(self) -> Optional[bytes]:
+        """Capture one screen frame: start stream → receive frame → stop stream."""
+        import asyncio
+        try:
+            return await asyncio.wait_for(self._gui_capture_screen_internal(), timeout=15.0)
+        except Exception:
+            return None
+
+    async def _gui_capture_screen_internal(self) -> Optional[bytes]:
+        try:
+            await self._ensure_rpc_session_started()
+
+            # Send StartScreenStreamRequest (no response expected before frames arrive)
+            start_req = flipper_pb2.Main()
+            start_req.command_id = self._get_next_command_id()
+            start_req.has_next = False
+            start_req.gui_start_screen_stream_request.CopyFrom(
+                gui_pb2.StartScreenStreamRequest()
+            )
+            start_data = start_req.SerializeToString()
+            await self.transport.send(self._encode_varint(len(start_data)) + start_data)
+
+            # Read messages until we get a gui_screen_frame
+            frame_data: Optional[bytes] = None
+            for _ in range(30):
+                msg = await self._receive_main_message(timeout=1.0)
+                if not msg:
+                    break
+                if msg.HasField("gui_screen_frame"):
+                    frame_data = bytes(msg.gui_screen_frame.data)
+                    break
+
+            # Send StopScreenStreamRequest regardless
+            stop_req = flipper_pb2.Main()
+            stop_req.command_id = self._get_next_command_id()
+            stop_req.has_next = False
+            stop_req.gui_stop_screen_stream_request.CopyFrom(
+                gui_pb2.StopScreenStreamRequest()
+            )
+            stop_data = stop_req.SerializeToString()
+            await self.transport.send(self._encode_varint(len(stop_data)) + stop_data)
+
+            # Drain remaining frames + the StopScreenStream response to avoid buffer desync.
+            # Without this, the next RPC call reads a stale response instead of its own.
+            stop_cmd_id = stop_req.command_id
+            for _ in range(20):
+                msg = await self._receive_main_message(timeout=0.3)
+                if not msg:
+                    break
+                if msg.command_id == stop_cmd_id:
+                    break  # consumed the stop response
+
+            return frame_data
+        except Exception:
+            return None
+
+    async def gui_send_input_event(self, key: int, input_type: int) -> bool:
+        """Send a GUI input event (key press/release/short/long)."""
+        import asyncio
+        try:
+            return await asyncio.wait_for(
+                self._gui_send_input_event_internal(key, input_type), timeout=15.0
+            )
+        except Exception:
+            return False
+
+    async def _gui_send_input_event_internal(self, key: int, input_type: int) -> bool:
         try:
             main_request = flipper_pb2.Main()
             main_request.command_id = self._get_next_command_id()
             main_request.has_next = False
-
-            req = storage_pb2.WriteRequest()
-            req.path = path
-            f = storage_pb2.File()
-            f.data = content
-            req.file.CopyFrom(f)
-            main_request.storage_write_request.CopyFrom(req)
-
-            main_response = await self._send_rpc_message(main_request)
-            return bool(main_response and main_response.command_status == flipper_pb2.CommandStatus.OK)
+            req = gui_pb2.SendInputEventRequest()
+            req.key = key
+            req.type = input_type
+            main_request.gui_send_input_event_request.CopyFrom(req)
+            resp = await self._send_rpc_message(main_request)
+            return bool(resp and resp.command_status == flipper_pb2.CommandStatus.OK)
         except Exception:
             return False

@@ -117,19 +117,49 @@ class FlipperApp:
         except Exception:
             return False
     
-    async def stop(self, app_name: str) -> bool:
+
+
+class FlipperGUI:
+    """
+    GUI operations wrapper.
+
+    Provides screen capture and input injection for Flipper Zero.
+    """
+
+    def __init__(self, client: 'FlipperClient'):
+        self.client = client
+
+    async def capture_screen(self) -> Optional[bytes]:
         """
-        Stop a running application.
-        
-        Args:
-            app_name: Application name
-            
+        Capture one screen frame.
+
         Returns:
-            True if stop successful
+            1024 raw bytes in SSD1306 format, or None on error
         """
-        # Not implemented yet over protobuf RPC in this repo.
-        # (The protobuf schema has AppExitRequest but needs target app context.)
-        return False
+        if not self.client.rpc:
+            return None
+        try:
+            return await self.client.rpc.gui_capture_screen()
+        except Exception:
+            return None
+
+    async def send_input(self, key: int, input_type: int) -> bool:
+        """
+        Send a GUI input event.
+
+        Args:
+            key: InputKey enum value (0=UP,1=DOWN,2=RIGHT,3=LEFT,4=OK,5=BACK)
+            input_type: InputType enum value (0=PRESS,1=RELEASE,2=SHORT,3=LONG,4=REPEAT)
+
+        Returns:
+            True if successful
+        """
+        if not self.client.rpc:
+            return False
+        try:
+            return await self.client.rpc.gui_send_input_event(key, input_type)
+        except Exception:
+            return False
 
 
 class FlipperClient:
@@ -162,6 +192,7 @@ class FlipperClient:
         # Sub-clients
         self.storage = FlipperStorage(self)
         self.app = FlipperApp(self)
+        self.gui = FlipperGUI(self)
         
         # SD card status cache
         self._sd_card_available: Optional[bool] = None

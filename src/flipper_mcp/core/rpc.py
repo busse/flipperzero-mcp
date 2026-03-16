@@ -581,6 +581,26 @@ class FlipperRPC:
             except Exception:
                 return False
         return False
+
+    async def gui_capture_screen(self) -> Optional[bytes]:
+        """Capture one screen frame (1024 bytes, SSD1306 format)."""
+        self._ensure_protobuf_rpc()
+        if self.protobuf_rpc:
+            try:
+                return await self.protobuf_rpc.gui_capture_screen()
+            except Exception:
+                pass
+        return None
+
+    async def gui_send_input_event(self, key: int, input_type: int) -> bool:
+        """Send GUI input event."""
+        self._ensure_protobuf_rpc()
+        if self.protobuf_rpc:
+            try:
+                return await self.protobuf_rpc.gui_send_input_event(key, input_type)
+            except Exception:
+                return False
+        return False
     
     async def _storage_read_via_cli(self, path: str) -> str:
         """
